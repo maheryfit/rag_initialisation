@@ -1,5 +1,7 @@
 """Configuration settings for the Icebreaker Bot."""
 
+from pathlib import Path
+
 # Model settings
 LLM_MODEL_ID = "llama3.2"  # Ollama model name
 OLLAMA_BASE_URL = "http://localhost:11434"
@@ -29,6 +31,9 @@ HYBRID_CANDIDATES = 10  # results taken from each side before merging
 
 # Chroma DB folder
 CHROMA_DIR = "chroma_db"
+
+# Accounts, secret key and one folder per user (pages and index), next to this file
+DATA_DIR = str(Path(__file__).resolve().parent / "data")
 
 # LLM prompt templates
 USER_QUESTION_TEMPLATE = """

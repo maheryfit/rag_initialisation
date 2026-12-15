@@ -42,6 +42,7 @@ llama_index_cache/
 chroma_db/
 chroma_db_eval/
 scraped_data/
+data/
 
 # Secrets and Credentials
 credentials.json

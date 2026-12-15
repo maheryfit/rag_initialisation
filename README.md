@@ -72,7 +72,7 @@ Comme il compare des mots exacts, il ne fait pas le lien entre une question en f
 Chaque construction écrit dans son propre dossier. La version active n'est jamais modifiée.
 
 ```
-chroma_db/
+data/users/u<id>/chroma_db/   # un dossier par utilisateur (voir « Comptes et espaces »)
 ├── active.json     # nom de la version active et de la précédente
 ├── v…/             # une version : collections Chroma, blocs, résumés et manifest.json
 └── v…/
@@ -81,7 +81,7 @@ chroma_db/
 - Le projet ne passe à la nouvelle version qu'après la réussite des six retrievers, en remplaçant `active.json` en
   une seule opération. En cas d'erreur ou de fermeture de l'application, l'ancienne version reste active.
 - Les vecteurs des blocs inchangés et les résumés des pages inchangées sont réutilisés.
-- Au démarrage, la version active est chargée sans vectoriser les pages et aucune construction n'est lancée. Si des
+- Quand un utilisateur ouvre la page, sa version active est chargée sans vectoriser les pages et aucune construction n'est lancée. Si des
   pages ont changé depuis, l'interface le signale : cliquez sur **Re-embed**. En ligne de commande, `main.py`
   construit une version avec `--url` ou s'il n'en existe aucune.
 - Les demandes reçues pendant une construction sont regroupées dans une seule construction suivante.
@@ -89,6 +89,29 @@ chroma_db/
   vous n'avez pas cliqué sur **Re-embed**.
 - Les anciennes versions et les dossiers incomplets sont supprimés automatiquement. Les fichiers créés dans
   `chroma_db/` avant ce système de versions ne sont ni réutilisés ni supprimés.
+
+## Comptes et espaces
+
+L'interface web demande une connexion. Chaque personne crée un compte (nom et mot de passe) sur `/register`, puis
+ne voit et n'interroge que ses propres pages.
+
+```
+data/
+├── users.db            # comptes (mots de passe hachés avec bcrypt) et sessions
+├── secret_key          # clé qui signe les cookies, créée au premier lancement
+└── users/u<id>/        # un espace par compte, nommé d'après son numéro, jamais d'après son nom
+    ├── scraped_data/   # ses pages en JSON
+    └── chroma_db/      # ses versions d'index
+```
+
+- L'identité vient du cookie de session vérifié par le serveur. Le périmètre de recherche est donc fixé avant la
+  recherche, par le dossier de l'utilisateur : aucun retriever n'est construit sur les pages de deux comptes.
+- Nom : 3 à 32 caractères parmi lettres, chiffres, `_`, `.` et `-`. Mot de passe : 8 caractères au moins, 72 octets
+  au plus. Après 5 échecs de connexion, le nom est bloqué 5 minutes, même avec le bon mot de passe.
+- La page `/account` permet de se déconnecter. Une session copiée avant la déconnexion ne fonctionne plus après.
+- Les constructions d'index de tous les comptes se font l'une après l'autre, car le modèle d'embedding est partagé.
+- `RAG_SECRET_KEY` : variable d'environnement qui remplace la clé de `data/secret_key`.
+- Les dossiers `chroma_db/` et `scraped_data/` créés avant les comptes ne sont ni lus ni supprimés.
 
 ## Le routeur de requêtes
 
@@ -109,6 +132,9 @@ choisir un retriever à la main.
 ├── smoke_test.py            # Test hors ligne (modèles factices)
 ├── test_indexing.py         # Test hors ligne des versions et de la construction en arrière-plan
 ├── test_app.py              # Test hors ligne de l'interface et du scraping sans perte
+├── test_accounts.py         # Test hors ligne des comptes, des sessions et du blocage
+├── test_auth_web.py         # Test hors ligne des pages de connexion
+├── test_workspaces.py       # Test hors ligne de l'isolation entre utilisateurs et de main.py
 ├── requirements.txt         # Dépendances
 └── modules/
     ├── web_spider.py        # Spider Scrapy, exécuté dans un processus séparé
@@ -117,6 +143,9 @@ choisir un retriever à la main.
     ├── retrievers.py        # Les six retrievers, leur sauvegarde et leur chargement
     ├── versions.py          # Dossiers de versions et version active
     ├── indexer.py           # Construction en arrière-plan
+    ├── accounts.py          # Comptes, mots de passe, sessions
+    ├── auth_web.py          # Pages /login, /register, /account et contrôle de session
+    ├── workspaces.py        # Un espace et un indexeur par utilisateur
     ├── router.py            # Choix du retriever
     ├── query_engine.py      # Recherche puis génération de la réponse
     └── llm_interface.py     # llama3.2 et bge-m3
@@ -158,10 +187,11 @@ python app.py
 
 Ouvrez `http://127.0.0.1:7860`.
 
-1. Dans **Process Web Page**, saisissez une URL et cliquez sur **Process Page**. La page est enregistrée, puis
-   l'index est construit en arrière-plan ; le panneau de droite affiche la progression.
-2. Dans **Chat**, gardez le retriever sur `auto` ou choisissez-en un.
-3. Posez votre question en français ou en anglais.
+1. Créez un compte, ou connectez-vous. Le lien **Compte et déconnexion** est en haut de l'interface.
+2. Dans **Process Web Page**, saisissez une URL et cliquez sur **Process Page**. La page est enregistrée dans votre
+   espace, puis l'index est construit en arrière-plan ; le panneau de droite affiche la progression.
+3. Dans **Chat**, gardez le retriever sur `auto` ou choisissez-en un.
+4. Posez votre question en français ou en anglais.
 
 Le bouton **Re-embed** lance une construction de toutes les pages enregistrées, par exemple après un échec. Le chat
 reste utilisable avec l'ancienne version pendant la construction.
@@ -172,14 +202,15 @@ question avec chacun des six retrievers.
 ### Ligne de commande
 
 ```bash
-# Scraper une page, puis discuter
-python main.py --url "https://quotes.toscrape.com/"
+# Scraper une page, puis discuter (le compte doit exister : créez-le sur la page web)
+python main.py --user alice --url "https://quotes.toscrape.com/"
 
 # Réutiliser les pages déjà scrapées avec un retriever précis
-python main.py --retriever bm25
+python main.py --user alice --retriever bm25
 ```
 
-Tapez `exit` pour quitter.
+`--user` choisit l'espace d'un compte existant, sans mot de passe : qui peut lancer le script a déjà accès aux
+fichiers. Tapez `exit` pour quitter.
 
 ### Comparer les retrievers
 
@@ -187,10 +218,10 @@ Le script de comparaison attend trois articles Wikipédia précis. Scrapez-les u
 l'invite de question apparaît) :
 
 ```bash
-python main.py --url "https://en.wikipedia.org/wiki/Eiffel_Tower"
-python main.py --url "https://fr.wikipedia.org/wiki/Photosynth%C3%A8se"
-python main.py --url "https://en.wikipedia.org/wiki/Honey_bee"
-python compare_retrievers.py
+python main.py --user alice --url "https://en.wikipedia.org/wiki/Eiffel_Tower"
+python main.py --user alice --url "https://fr.wikipedia.org/wiki/Photosynth%C3%A8se"
+python main.py --user alice --url "https://en.wikipedia.org/wiki/Honey_bee"
+python compare_retrievers.py --user alice
 ```
 
 Le script mesure la **recherche**, pas la qualité des réponses du LLM : passage attendu trouvé, part des résultats
@@ -204,6 +235,9 @@ ne permet pas de conclure qu'un retriever est toujours meilleur.
 python smoke_test.py
 python test_indexing.py
 python test_app.py
+python test_accounts.py
+python test_auth_web.py
+python test_workspaces.py
 ```
 
 Il vérifie l'extraction HTML, le filtrage des adresses locales, les six retrievers et le routeur avec des modèles
@@ -236,7 +270,13 @@ factices. Il ne mesure ni la qualité des réponses ni celle de la recherche.
 - **Lenteur possible** : les embeddings sur CPU et les résumés de `document_summary` prennent du temps sur de longues
   pages.
 - **Réponses à vérifier** : un petit modèle comme `llama3.2` peut se tromper, même avec le bon passage.
-- **Usage local par un seul utilisateur** : l'application écoute sur `127.0.0.1`. Contre le *DNS rebinding*, le
-  contenu venant d'une adresse non publique est rejeté, mais la requête peut déjà avoir été envoyée. Ne l'exposez pas à des utilisateurs non fiables.
+- **Usage local** : l'application écoute sur `127.0.0.1`. Contre le *DNS rebinding*, le contenu venant d'une adresse
+  non publique est rejeté, mais la requête peut déjà avoir été envoyée. Ne l'exposez pas à des utilisateurs non fiables.
+- **Comptes** : le cookie de session n'est pas marqué `Secure` (HTTP local) : placez l'application derrière HTTPS
+  avant tout accès par le réseau. L'inscription est ouverte à qui atteint le serveur. Il n'y a ni réinitialisation
+  du mot de passe, ni suppression de compte. Le blocage après 5 échecs est gardé en mémoire (remis à zéro au
+  redémarrage) et peut empêcher quelqu'un de se connecter sous son propre nom.
+- **Espaces séparés** : une page demandée par deux comptes est vectorisée deux fois. Les index chargés restent en
+  mémoire tant que l'application tourne.
 
 Avant de scraper un site, vérifiez ses conditions d'utilisation, même si son `robots.txt` autorise le crawling.

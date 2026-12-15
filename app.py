@@ -4,14 +4,19 @@ import html
 import sys
 import logging
 from functools import lru_cache
-import gradio as gr
+from pathlib import Path
 
+import gradio as gr
+import uvicorn
+from fastapi import FastAPI
+
+from modules.accounts import Accounts
+from modules.auth_web import APP_PATH, build_app, load_secret_key
 from modules.data_extraction import scrape_web_page, output_path
-from modules.data_processing import load_documents
-from modules.indexer import Indexer
 from modules.llm_interface import change_llm_model, create_watsonx_embedding, create_watsonx_llm
 from modules.query_engine import answer_user_query, source_urls, AUTO
 from modules.retrievers import RETRIEVER_NAMES
+from modules.workspaces import Workspaces
 import config
 
 # Set up logging
@@ -27,9 +32,19 @@ logger = logging.getLogger(__name__)
 
 embedding_model = lru_cache(maxsize=1)(create_watsonx_embedding)
 
-# ponytail: one index shared by every browser tab (single local user, one app process).
-# Use one root folder per user if several people use the app.
-indexer = Indexer(config.CHROMA_DIR, load_documents, embedding_model, create_watsonx_llm)
+# One space (saved pages, index versions, indexer) per user, in config.DATA_DIR/users/u<id>/.
+workspaces = Workspaces(config.DATA_DIR, embedding_model, create_watsonx_llm)
+
+
+def user_id(request: gr.Request) -> int:
+    """Id of the logged-in user, given by the server from the session cookie.
+
+    Never read from a value sent by the page: a user could then ask for another space.
+    """
+    try:
+        return int(request.username)
+    except (TypeError, ValueError):
+        raise PermissionError("Not logged in.") from None
 
 # labels of modules.indexer.STEP_NAMES
 STEPS = {
@@ -82,43 +97,46 @@ def _panel(lines):
     return f'<div aria-live="polite"><h3>Construction de l’index</h3>{"".join(lines)}</div>'
 
 
-def current_status():
-    return render_status(indexer.status())
+def current_status(request: gr.Request):
+    return render_status(workspaces.indexer(user_id(request)).status())
 
 
-def load_index():
-    """Load the saved index when the page opens. Never builds."""
-    indexer.load()
+def load_index(request: gr.Request):
+    """Load the saved index of the logged-in user when the page opens. Never builds."""
+    workspaces.indexer(user_id(request)).load()
 
 
-def reembed(selected_model):
-    """Ask for a new version of the index, built in the background."""
+def reembed(selected_model, request: gr.Request):
+    """Ask for a new version of the user's index, built in the background."""
+    indexer = workspaces.indexer(user_id(request))
     change_llm_model(selected_model)
     indexer.request()
     return "⏳ Build requested. The current index stays available."
 
 
-def process_url(url, selected_model):
+def process_url(url, selected_model, request: gr.Request):
     """Scrape a web page, save it as JSON, then ask for a new index version.
 
     Yields:
         Messages about the scraping. The build progress comes from ``current_status``.
     """
+    uid = user_id(request)
     url = (url or "").strip()
     if not url:
         yield "⚠️ Please enter a web page URL."
         return
     yield "⏳ Scraping..."
-    data = scrape_web_page(url)
+    data_dir = str(workspaces.scraped_dir(uid))
+    data = scrape_web_page(url, data_dir)
     if not data:
         yield (
             "❌ Nothing scraped. The URL may be invalid or not public, the site's robots.txt "
             "may disallow crawling (LinkedIn does), or the request failed. See the terminal log."
         )
         return
-    reembed(selected_model)
+    reembed(selected_model, request)
     yield (
-        f"✅ Saved to {output_path(url)}. Indexing runs in the background.\n\n"
+        f"✅ Saved to {output_path(url, data_dir)}. Indexing runs in the background.\n\n"
         f"Title: {data['title']}\n\n{data['text'][:1000]}"
     )
 
@@ -132,7 +150,7 @@ def plain_text(text):
     return html.escape(str(text), quote=False).replace("[", "&#91;").replace("]", "&#93;")
 
 
-def chat(user_query, retriever_name, chat_history):
+def chat(user_query, retriever_name, chat_history, request: gr.Request):
     """Answer a question about the scraped pages.
 
     Args:
@@ -147,7 +165,7 @@ def chat(user_query, retriever_name, chat_history):
         return chat_history, ""
 
     # read once: a build can switch to a new version while this question is answered
-    knowledge_base = indexer.knowledge_base
+    knowledge_base = workspaces.indexer(user_id(request)).knowledge_base
     if knowledge_base is None:
         answer = "⚠️ No index ready. Click Re-embed, or process a URL."
     else:
@@ -173,6 +191,7 @@ def create_gradio_interface():
     with gr.Blocks(title="Web Page RAG") as demo:
         gr.Markdown("# Web Page RAG")
         gr.Markdown("Scrape web pages, then ask questions in French or English")
+        gr.Markdown("[Compte et déconnexion](/account)")
 
         with gr.Tab("Process Web Page"):
             with gr.Row():
@@ -192,7 +211,7 @@ def create_gradio_interface():
 
                 with gr.Column():
                     index_message = gr.Textbox(label="Index status", lines=3)
-                    steps_html = gr.HTML(render_status(indexer.status())[0])
+                    steps_html = gr.HTML()
 
             process_btn.click(
                 fn=process_url,
@@ -231,15 +250,22 @@ def create_gradio_interface():
     return demo
 
 
+def create_app() -> FastAPI:
+    """Login pages at /, the Gradio interface at /app for logged-in users only."""
+    accounts = Accounts(str(Path(config.DATA_DIR, "users.db")))
+    app, current_user = build_app(accounts, load_secret_key(config.DATA_DIR))
+    return gr.mount_gradio_app(
+        app, create_gradio_interface(), path=APP_PATH, auth_dependency=current_user,
+        server_name="127.0.0.1", server_port=7860,
+    )
+
+
 def main():
-    # Load the saved index before serving the page, so the chat is ready as soon as it opens.
-    # This embeds no page and never builds. The wait is mostly the embedding model loading.
-    logger.info("Loading the saved index...")
-    indexer.load()
-    demo = create_gradio_interface()
-    # Local only: the scraper fetches any URL it is given, so do not expose the app
-    # to the network without authentication.
-    demo.launch(server_name="127.0.0.1", server_port=7860, share=False)
+    # The server loads and builds nothing at start: each user's saved index loads, without
+    # embedding any page, when that user opens the page (see load_index).
+    # Local only: the scraper fetches any URL it is given, so do not expose the app to the
+    # network, and put it behind HTTPS first (the session cookie is not marked Secure).
+    uvicorn.run(create_app(), host="127.0.0.1", port=7860)
 
 
 if __name__ == "__main__":

@@ -11,3 +11,6 @@ gradio
 scrapy
 chromadb
 llama-index-vector-stores-chroma
+bcrypt
+itsdangerous
+python-multipart

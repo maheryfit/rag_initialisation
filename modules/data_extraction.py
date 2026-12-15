@@ -7,7 +7,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import Dict, Any
+from typing import Any, Dict, Optional
 from urllib.parse import urlparse
 
 import config
@@ -19,26 +19,27 @@ logger = logging.getLogger(__name__)
 SPIDER_PATH = Path(__file__).with_name("web_spider.py")
 
 
-def output_path(url: str) -> Path:
-    """JSON file where the scraped data for ``url`` is stored."""
+def output_path(url: str, data_dir: Optional[str] = None) -> Path:
+    """JSON file where the scraped data for ``url`` is stored (in ``data_dir``, or the default folder)."""
     host = (urlparse(url).hostname or "page").replace(":", "-")
     digest = hashlib.sha256(url.encode()).hexdigest()[:10]
-    return Path(config.SCRAPED_DATA_DIR) / f"{host}-{digest}.json"
+    return Path(data_dir or config.SCRAPED_DATA_DIR) / f"{host}-{digest}.json"
 
 
-def scrape_web_page(url: str) -> Dict[str, Any]:
+def scrape_web_page(url: str, data_dir: Optional[str] = None) -> Dict[str, Any]:
     """Scrape one public web page with Scrapy and save it to a JSON file.
 
     Sites whose robots.txt disallows crawling (LinkedIn, for example) return no data.
 
     Args:
         url: http(s) URL of the page.
+        data_dir: Folder for the JSON file (default: ``config.SCRAPED_DATA_DIR``).
 
     Returns:
         Dictionary with the scraped page data (empty dict if nothing could be scraped).
     """
     url = url.strip()
-    path = output_path(url).resolve()
+    path = output_path(url, data_dir).resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
     # Scraped into a temporary file, so that a failed scrape keeps the previous JSON and a
     # background build never reads a half-written one (load_documents only reads *.json).
