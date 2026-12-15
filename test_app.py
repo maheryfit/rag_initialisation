@@ -131,6 +131,13 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         history, _ = app.chat("question ?", "auto", [], BOB)
         assert "answer for bob" in history[-1]["content"]
 
+    # the status shown in the chat can hold error text from scraped pages: it must not render as Markdown or HTML
+    fake = FakeWorkspaces(tmp)
+    fake.indexers[1] = FakeIndexer("![x](http://evil.test/?q=secret) <img src=x>")
+    with patch.object(app, "workspaces", fake):
+        history, _ = app.chat("question ?", "auto", [], ALICE)
+    assert "![" not in history[-1]["content"] and "<img" not in history[-1]["content"], history[-1]["content"]
+
     # after the login the saved index of that user loads in the background: the retrievers are ready
     # when the page opens, and nothing is embedded or built
     fake = FakeWorkspaces(tmp)

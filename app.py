@@ -187,7 +187,9 @@ def chat(user_query, retriever_name, chat_history, request: gr.Request):
     indexer = workspaces.indexer(user_id(request))
     knowledge_base = indexer.knowledge_base
     if knowledge_base is None:
-        answer = "⚠️ No index ready. " + (indexer.status()["message"] or "Click Re-embed, or process a URL.")
+        answer = "⚠️ No index ready. " + plain_text(
+            indexer.status()["message"] or "Click Re-embed, or process a URL."
+        )
     else:
         try:
             response, used = answer_user_query(knowledge_base, user_query, retriever_name)
