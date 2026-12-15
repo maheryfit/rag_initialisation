@@ -21,7 +21,8 @@ def csrf(page):
 
 with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
     accounts = Accounts(str(Path(tmp, "users.db")))
-    app, current_user = build_app(accounts, "test-secret-key")
+    logins = []
+    app, current_user = build_app(accounts, "test-secret-key", on_login=logins.append)
 
     @app.get("/app/ping")
     def ping(request: Request):
@@ -49,6 +50,7 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
     created = client.post("/register", data={**form, "csrf": token})
     assert created.status_code == 303 and created.headers["location"] == "/app"
     uid = accounts.user_id("alice")
+    assert logins == [uid], "signing up starts the loading of the index of this user"
     assert client.get("/app/ping").json() == {"user": str(uid)}
     assert client.get("/").headers["location"] == "/app"
     again = new_client().post("/register", data={**form, "csrf": csrf(new_client().get("/register").text)})
@@ -76,6 +78,17 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
     assert client.post("/login", data={"name": "alice", "password": "motdepasse1"}).status_code == 403
     ok = client.post("/login", data={"name": "ALICE", "password": "motdepasse1", "csrf": page_token})
     assert ok.status_code == 303 and client.get("/app/ping").json() == {"user": str(uid)}
+    assert logins == [uid, uid], "a failed login starts nothing, a good one does"
+
+    # a failing start-up task never prevents the login
+    def broken(user_id):
+        raise RuntimeError("boom")
+
+    fragile, _ = build_app(accounts, "another-key", on_login=broken)
+    other = TestClient(fragile, follow_redirects=False)
+    other_token = csrf(other.get("/login").text)
+    assert other.post("/login", data={"name": "alice", "password": "motdepasse1",
+                                      "csrf": other_token}).status_code == 303
 
     # a tampered cookie is refused
     cookie = client.cookies.get("session")

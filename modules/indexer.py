@@ -60,6 +60,7 @@ class Indexer:
         with self._disk_lock:
             if self.knowledge_base is not None or self.status()["running"]:
                 return
+            self._set(message="⏳ Loading the saved index (the embedding model takes a few seconds)...")
             try:
                 versions.cleanup(self.root)
                 message = self._load_active()

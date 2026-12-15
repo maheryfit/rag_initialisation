@@ -3,6 +3,7 @@
 import html
 import sys
 import logging
+import threading
 from functools import lru_cache
 from pathlib import Path
 
@@ -31,6 +32,11 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 embedding_model = lru_cache(maxsize=1)(create_watsonx_embedding)
+
+# Models offered in the page (Ollama models; add more after `ollama pull`). The model in use is
+# global to the app, and the name comes from the page, so nothing else is accepted.
+AVAILABLE_MODELS = [config.LLM_MODEL_ID]
+UNKNOWN_MODEL = "⚠️ Unknown model."
 
 # One space (saved pages, index versions, indexer) per user, in config.DATA_DIR/users/u<id>/.
 workspaces = Workspaces(config.DATA_DIR, embedding_model, create_watsonx_llm)
@@ -97,6 +103,14 @@ def _panel(lines):
     return f'<div aria-live="polite"><h3>Construction de l’index</h3>{"".join(lines)}</div>'
 
 
+def warm_up(uid: int) -> threading.Thread:
+    """Start loading the saved index of a user who just logged in, so the retrievers are ready
+    when the page opens. Loads from disk only: no page is embedded and no build starts."""
+    thread = threading.Thread(target=lambda: workspaces.indexer(uid).load(), daemon=True)
+    thread.start()
+    return thread
+
+
 def current_status(request: gr.Request):
     return render_status(workspaces.indexer(user_id(request)).status())
 
@@ -109,6 +123,8 @@ def load_index(request: gr.Request):
 def reembed(selected_model, request: gr.Request):
     """Ask for a new version of the user's index, built in the background."""
     indexer = workspaces.indexer(user_id(request))
+    if selected_model not in AVAILABLE_MODELS:
+        return UNKNOWN_MODEL
     change_llm_model(selected_model)
     indexer.request()
     return "⏳ Build requested. The current index stays available."
@@ -121,6 +137,9 @@ def process_url(url, selected_model, request: gr.Request):
         Messages about the scraping. The build progress comes from ``current_status``.
     """
     uid = user_id(request)
+    if selected_model not in AVAILABLE_MODELS:
+        yield UNKNOWN_MODEL
+        return
     url = (url or "").strip()
     if not url:
         yield "⚠️ Please enter a web page URL."
@@ -165,9 +184,10 @@ def chat(user_query, retriever_name, chat_history, request: gr.Request):
         return chat_history, ""
 
     # read once: a build can switch to a new version while this question is answered
-    knowledge_base = workspaces.indexer(user_id(request)).knowledge_base
+    indexer = workspaces.indexer(user_id(request))
+    knowledge_base = indexer.knowledge_base
     if knowledge_base is None:
-        answer = "⚠️ No index ready. Click Re-embed, or process a URL."
+        answer = "⚠️ No index ready. " + (indexer.status()["message"] or "Click Re-embed, or process a URL.")
     else:
         try:
             response, used = answer_user_query(knowledge_base, user_query, retriever_name)
@@ -185,8 +205,6 @@ def chat(user_query, retriever_name, chat_history, request: gr.Request):
 
 def create_gradio_interface():
     """Create the Gradio interface."""
-    # Define available LLM models
-    available_models = [config.LLM_MODEL_ID]  # Ollama models; add more after `ollama pull`
 
     with gr.Blocks(title="Web Page RAG") as demo:
         gr.Markdown("# Web Page RAG")
@@ -201,7 +219,7 @@ def create_gradio_interface():
                         placeholder="https://quotes.toscrape.com/"
                     )
                     model_dropdown = gr.Dropdown(
-                        choices=available_models,
+                        choices=AVAILABLE_MODELS,
                         label="Select LLM Model",
                         value=config.LLM_MODEL_ID
                     )
@@ -253,7 +271,7 @@ def create_gradio_interface():
 def create_app() -> FastAPI:
     """Login pages at /, the Gradio interface at /app for logged-in users only."""
     accounts = Accounts(str(Path(config.DATA_DIR, "users.db")))
-    app, current_user = build_app(accounts, load_secret_key(config.DATA_DIR))
+    app, current_user = build_app(accounts, load_secret_key(config.DATA_DIR), on_login=warm_up)
     return gr.mount_gradio_app(
         app, create_gradio_interface(), path=APP_PATH, auth_dependency=current_user,
         server_name="127.0.0.1", server_port=7860,

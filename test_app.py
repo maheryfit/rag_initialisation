@@ -6,6 +6,7 @@ import json
 import os
 import re
 import tempfile
+import time
 from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
@@ -108,6 +109,17 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         assert app.current_status(ALICE)[1] == "message of user 1"
         assert app.current_status(BOB)[1] == "message of user 2"
 
+    # the model name comes from the page, so only the models offered are accepted (the model is global)
+    changed, scraped = [], []
+    fake = FakeWorkspaces(tmp)
+    with patch.multiple(app, workspaces=fake, change_llm_model=changed.append,
+                        scrape_web_page=lambda u, data_dir=None: scraped.append(u) or {"title": "T", "text": "x"}):
+        assert "Unknown" in app.reembed("evil-model", ALICE)
+        assert "Unknown" in list(app.process_url("https://e.com", "evil-model", ALICE))[-1]
+        assert changed == [] and scraped == [] and fake.count(1) == 0
+        app.reembed(config.LLM_MODEL_ID, ALICE)
+        assert changed == [config.LLM_MODEL_ID] and fake.count(1) == 1
+
     # chat reads the index of the logged-in user only
     fake = FakeWorkspaces(tmp)
     fake.indexer(2).knowledge_base = SimpleNamespace(owner="bob")
@@ -115,8 +127,16 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
                         answer_user_query=lambda kb, q, r: (f"answer for {kb.owner}", "vector")):
         history, box = app.chat("question ?", "auto", [], ALICE)
         assert "No index ready" in history[-1]["content"] and box == ""
+        assert "message of user 1" in history[-1]["content"], "says why: loading, no index yet, ..."
         history, _ = app.chat("question ?", "auto", [], BOB)
         assert "answer for bob" in history[-1]["content"]
+
+    # after the login the saved index of that user loads in the background: the retrievers are ready
+    # when the page opens, and nothing is embedded or built
+    fake = FakeWorkspaces(tmp)
+    with patch.object(app, "workspaces", fake):
+        app.warm_up(2).join(10)
+    assert list(fake.indexers) == [2] and fake.indexers[2].loads == 1 and fake.indexers[2].requests == 0
 
     # build progress shown in the page
     status = {"running": True, "queued": True, "version": "v1", "message": "building",
@@ -154,6 +174,19 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         own = Path(pages, "own")
         assert data_extraction.output_path(URL, str(own)).parent == own
 
+        # a hostile URL cannot make the file leave the folder of its user (another account's folder)
+        back = "\\"
+        hostile = [
+            "http://" + back.join(["..", "..", "u2", "scraped_data", "x"]) + "/",
+            "http://a" + back + "b/", "http://a/../b", "http://[::1]/", "http://a%2f..%2fb/", "http:///",
+            "http://" + "a" * 300 + ".com/", "http://[bad/",
+        ]
+        for url in hostile + [URL]:
+            target = data_extraction.output_path(url, str(own))
+            assert target.parent == own and target.resolve().is_relative_to(own.resolve()), (url, target)
+            assert len(target.name) < 150, (url, target.name)
+        assert data_extraction.output_path(URL, str(own)).name.startswith("example.com-"), "normal names unchanged"
+
     # the server starts without loading or building anything: the index loads when a user opens the page
     calls = []
     with patch.object(app, "create_app", lambda: "application"), \
@@ -170,8 +203,15 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
     anonymous = TestClient(web, follow_redirects=False)
     assert browser.get("/app/").status_code == 303 and browser.get("/app/").headers["location"] == "/login"
     token = re.search(r'name="csrf" value="([^"]+)"', browser.get("/register").text).group(1)
-    registered = browser.post("/register", data={"name": "alice", "password": "motdepasse1", "csrf": token})
+    started = FakeWorkspaces(tmp)
+    with patch.object(app, "workspaces", started):
+        registered = browser.post("/register", data={"name": "alice", "password": "motdepasse1", "csrf": token})
+        for _ in range(100):  # the load runs in a thread
+            if 1 in started.indexers and started.indexers[1].loads:
+                break
+            time.sleep(0.05)
     assert registered.status_code == 303
+    assert started.indexers[1].loads == 1 and started.indexers[1].requests == 0, "signing up loads the index"
     assert browser.get("/app/").status_code == 200
     assert browser.get("/app/config").status_code == 200, "the cookie of the parent app reaches Gradio"
     assert anonymous.get("/app/config").status_code == 303

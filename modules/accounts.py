@@ -100,7 +100,9 @@ class Accounts:
     def verify(self, name: str, password: str) -> Optional[int]:
         """User id if the name and password match, else None (also while the name is locked)."""
         key = (name or "").lower()
-        if self._locked(key):
+        # The attempt is counted before the slow password check, so that many parallel guesses
+        # cannot all pass the limit. A success takes the attempt back below.
+        if not self._reserve(key):
             return None
         with self._connect() as db:
             row = db.execute(
@@ -113,19 +115,18 @@ class Accounts:
             with self._lock:
                 self._failures.pop(key, None)
             return row[0]
-        with self._lock:
-            self._failures.setdefault(key, []).append(self._clock())
-        return None
+        return None  # the reserved attempt stays counted as a failure
 
-    def _locked(self, key: str) -> bool:
+    def _reserve(self, key: str) -> bool:
+        """Count one attempt for this name. False if the name already had too many in the last 5 minutes."""
         with self._lock:
             now = self._clock()
             recent = [t for t in self._failures.get(key, []) if now - t < LOCK_SECONDS]
-            if recent:
+            if len(recent) >= MAX_FAILURES:
                 self._failures[key] = recent
-            else:
-                self._failures.pop(key, None)
-            return len(recent) >= MAX_FAILURES
+                return False
+            self._failures[key] = recent + [now]
+            return True
 
     def open_session(self, user_id: int) -> str:
         token = secrets.token_urlsafe(32)

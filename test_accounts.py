@@ -1,6 +1,11 @@
 """Offline check of accounts, sessions and login throttling. Run: python test_accounts.py"""
 import tempfile
+import threading
+import time
 from pathlib import Path
+from unittest.mock import patch
+
+import bcrypt
 
 from modules.accounts import Accounts
 
@@ -60,5 +65,25 @@ with tempfile.TemporaryDirectory() as tmp:
     accounts.close_session(None)  # no error
     clock[0] += 7 * 86400 + 1
     assert accounts.session_user(other) is None, "expired"
+
+# parallel guesses cannot slip past the limit: an attempt is counted before the slow password check
+with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+    accounts = Accounts(str(Path(tmp, "users.db")))
+    accounts.create_user("carol", "motdepasse1")
+    checked, real_check = [], bcrypt.checkpw
+
+    def slow_check(password, hashed):
+        checked.append(1)
+        time.sleep(0.05)
+        return real_check(password, hashed)
+
+    with patch.object(bcrypt, "checkpw", slow_check):
+        crowd = [threading.Thread(target=accounts.verify, args=("carol", "faux")) for _ in range(30)]
+        for thread in crowd:
+            thread.start()
+        for thread in crowd:
+            thread.join()
+    assert len(checked) <= 5, f"{len(checked)} passwords were checked in parallel, the limit is 5"
+    assert accounts.verify("carol", "motdepasse1") is None, "locked after the burst"
 
 print("accounts ok")
