@@ -34,6 +34,15 @@ logger = logging.getLogger(__name__)
 RETRIEVER_NAMES = ["vector", "document_summary", "bm25", "auto_merging", "recursive", "hybrid"]
 
 
+def _close(client) -> None:
+    """Release a Chroma client; never raises."""
+    if client is not None:
+        try:
+            client.close()
+        except Exception:
+            logger.warning("Could not close a Chroma client", exc_info=True)
+
+
 class HybridRetriever(BaseRetriever):
     """Weighted average of normalised vector and BM25 scores.
 
@@ -63,15 +72,17 @@ class HybridRetriever(BaseRetriever):
 class CachedSummarizer:
     """Response synthesizer that reuses the saved summary of an unchanged page."""
 
-    def __init__(self, synthesizer, saved: dict, hashes: dict):
+    def __init__(self, synthesizer, saved: dict, hashes: dict, llm_name: str):
         self._synthesizer = synthesizer
-        self._saved = saved  # {doc_id: {"hash": ..., "summary": ...}}
+        self._saved = saved  # {doc_id: {"hash": ..., "summary": ..., "llm": ...}}
         self._hashes = hashes  # {doc_id: hash of the current text}
+        self._llm_name = llm_name  # a summary written by another model is written again
 
     def synthesize(self, query, nodes):
         doc_id = nodes[0].node.ref_doc_id
         saved = self._saved.get(doc_id)
-        if saved and saved["hash"] == self._hashes[doc_id]:
+        if (isinstance(saved, dict) and saved.get("hash") == self._hashes[doc_id]
+                and saved.get("llm") == self._llm_name and saved.get("summary")):
             return Response(saved["summary"])
         return self._synthesizer.synthesize(query=query, nodes=nodes)
 
@@ -98,15 +109,41 @@ class KnowledgeBase:
         self._init_common(embed_model, llm, chroma_dir or config.CHROMA_DIR)
         self.documents = documents
         self.chunks = self._splitter(config.CHUNK_SIZES[0]).get_nodes_from_documents(documents)
-        self._previous = None
         self._saved_summaries = {}
         if previous_dir:
+            self._open_previous(previous_dir)
+
+    def _open_previous(self, previous_dir: str) -> None:
+        """Open the older version whose vectors and summaries are reused.
+
+        Reusing is only a saving: if that version is damaged, what cannot be read is
+        computed again instead of stopping the build (this is how Re-embed repairs it).
+        """
+        try:
             self._previous = chromadb.PersistentClient(path=str(previous_dir))
+        except Exception:
+            logger.warning("Previous version %s cannot be opened, nothing is reused", previous_dir,
+                           exc_info=True)
+        try:
             summaries = Path(previous_dir, "summaries.json")
             if summaries.exists():
                 self._saved_summaries = json.loads(summaries.read_text(encoding="utf-8"))
+        except Exception:
+            logger.warning("Summaries of %s cannot be read, they are written again", previous_dir,
+                           exc_info=True)
+
+    def release_previous(self) -> None:
+        """Close the older version once this one is saved: its files can then be deleted."""
+        client, self._previous = self._previous, None
+        _close(client)
+
+    def close(self) -> None:
+        """Close every Chroma client of this knowledge base (needed to delete its folder on Windows)."""
+        self.release_previous()
+        _close(self.client)
 
     def _init_common(self, embed_model, llm, chroma_dir) -> None:
+        self._previous = None
         self.embed_model = embed_model
         self.llm = llm
         self.chroma_dir = Path(chroma_dir)
@@ -128,6 +165,7 @@ class KnowledgeBase:
             document.doc_id: {
                 "hash": text_hash(document.text),
                 "summary": index.get_document_summary(document.doc_id),
+                "llm": self.llm.metadata.model_name,
             }
             for document in self.documents
         })
@@ -143,8 +181,12 @@ class KnowledgeBase:
         data = json.loads((folder / "chunks.json").read_text(encoding="utf-8"))
         knowledge_base = cls.__new__(cls)
         knowledge_base._init_common(embed_model, llm, folder)
-        knowledge_base.chunks = [TextNode.from_dict(item) for item in data]
-        knowledge_base._load_retrievers()
+        try:
+            knowledge_base.chunks = [TextNode.from_dict(item) for item in data]
+            knowledge_base._load_retrievers()
+        except Exception:
+            knowledge_base.close()  # a half-loaded version must not keep its files locked
+            raise
         return knowledge_base
 
     def _stored_index(self, collection: str) -> VectorStoreIndex:
@@ -240,6 +282,7 @@ class KnowledgeBase:
             get_response_synthesizer(llm=self.llm, response_mode="tree_summarize"),
             self._saved_summaries,
             {document.doc_id: text_hash(document.text) for document in self.documents},
+            self.llm.metadata.model_name,
         )
         storage = chroma_storage(self.client, "summaries")
         index = DocumentSummaryIndex.from_documents(
