@@ -24,8 +24,11 @@ class Indexer:
         load_pages: Callable[[], list],
         embed_model: Callable[[], Any],
         llm: Callable[[], Any],
+        build_lock: Optional[threading.Lock] = None,
     ):
+        """``build_lock`` can be shared by several indexers so that their builds run one at a time."""
         self.root = root
+        self._build_lock = build_lock or threading.Lock()
         self._load_pages = load_pages
         self._embed_model = embed_model
         self._llm = llm
@@ -94,7 +97,8 @@ class Indexer:
 
     def _run(self) -> None:
         while True:
-            self._build()
+            with self._build_lock:
+                self._build()
             with self._lock:  # same lock as request(), so that no request is lost
                 if not self._state["queued"]:
                     self._state["running"] = False

@@ -2,19 +2,26 @@
 
 A question counts as a hit when the retrieved context contains the expected passage,
 so the score measures retrieval only, not the quality of the LLM's answer.
-Scrape the three Wikipedia pages below first (python main.py --url ...).
+Scrape the three Wikipedia pages below first (python main.py --user NAME --url ...), then run
+python compare_retrievers.py --user NAME.
 """
 
+import argparse
 import json
 import re
+import sys
 import time
+from pathlib import Path
 
 from llama_index.core.utils import get_tokenizer
 
+import config
+from modules.accounts import Accounts
 from modules.data_processing import load_documents
 from modules.llm_interface import create_watsonx_embedding, create_watsonx_llm
 from modules.retrievers import KnowledgeBase, RETRIEVER_NAMES
 from modules.router import route_query
+from modules.workspaces import Workspaces
 
 EIFFEL = "https://en.wikipedia.org/wiki/Eiffel_Tower"
 PHOTO = "https://fr.wikipedia.org/wiki/Photosynth%C3%A8se"
@@ -42,7 +49,13 @@ def squash(text: str) -> str:
 
 
 def main():
-    documents = load_documents()
+    parser = argparse.ArgumentParser(description="Compare the six retrievers")
+    parser.add_argument("--user", required=True, help="Account whose scraped pages are compared")
+    args = parser.parse_args()  # before opening the accounts file, which would create it
+    user_id = Accounts(str(Path(config.DATA_DIR, "users.db"))).user_id(args.user)
+    if user_id is None:
+        sys.exit("Unknown user. Create the account on the web page first.")
+    documents = load_documents(str(Workspaces(config.DATA_DIR, None, None).scraped_dir(user_id)))
     missing = {EIFFEL, PHOTO, BEE} - {d.doc_id for d in documents}
     assert not missing, f"Scrape these pages first: {missing}"
     texts = {d.doc_id: squash(d.text) for d in documents}
