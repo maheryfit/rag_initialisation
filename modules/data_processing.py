@@ -62,9 +62,14 @@ def reuse_vectors(
         return
     try:
         collection = previous_client.get_collection(collection_name)
+        stored = collection.get(include=["embeddings", "documents"])
     except NotFoundError:
         return
-    stored = collection.get(include=["embeddings", "documents"])
+    except Exception:
+        # Reusing is only a saving: a damaged old version must not stop the new build.
+        logger.warning("'%s': the previous vectors cannot be read, embedding again", collection_name,
+                       exc_info=True)
+        return
     vectors = dict(zip(stored["documents"], stored["embeddings"]))
     reused = 0
     for node in nodes:

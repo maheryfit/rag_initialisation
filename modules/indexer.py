@@ -33,6 +33,7 @@ class Indexer:
         self._embed_model = embed_model
         self._llm = llm
         self.knowledge_base: Optional[KnowledgeBase] = None
+        self._retired: Optional[KnowledgeBase] = None  # the one before, kept open for a chat still using it
         self._state = {"running": False, "queued": False, "progress": {}, "message": "",
                        "version": None}
         self._lock = threading.Lock()  # protects _state
@@ -111,6 +112,7 @@ class Indexer:
         """Build a new version folder and switch to it only if every step succeeds."""
         self._set(progress={}, message="⏳ Building a new version...")
         step, started = STEP_NAMES[0], time.perf_counter()
+        knowledge_base = None
 
         def start(name):
             nonlocal step, started
@@ -146,15 +148,32 @@ class Indexer:
 
             start("activate")
             knowledge_base.save()
+            knowledge_base.release_previous()  # nothing more to reuse: its files can be deleted
             versions.activate(self.root, folder, versions.manifest(documents, model.model_name))
-            self.knowledge_base = knowledge_base
+            self._swap(knowledge_base)
             done(folder.name)
             self._set(version=folder.name, message="✅ New version active. Go to the Chat tab.")
         except Exception as e:
             logger.exception("Build failed at step %s", step)
+            if knowledge_base is not None and knowledge_base is not self.knowledge_base:
+                knowledge_base.close()  # a failed build must not keep its files locked
             self._step_status(step, "failed", str(e))
             kept = " The previous version stays active." if self.knowledge_base else ""
             self._set(message=f"❌ Build failed at step '{step}': {e}.{kept} Click Re-embed to retry.")
+
+    def _swap(self, new: KnowledgeBase) -> None:
+        """Use ``new``, close the version from two builds ago and delete the folders nobody needs.
+
+        On Windows a folder cannot be deleted while Chroma holds its files, so a version is
+        closed as soon as it is no longer the active or the previous one. The previous version
+        stays open: a chat that started on it may still be running.
+        """
+        old, self.knowledge_base = self.knowledge_base, new
+        if self._retired is not None:
+            self._retired.close()
+        self._retired = old
+        with self._disk_lock:
+            versions.cleanup(self.root)
 
     def _reusable_version(self, model_name: str) -> Optional[str]:
         """Folder of the active version if its vectors can be reused."""
