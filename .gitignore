@@ -44,6 +44,9 @@ chroma_db_eval/
 scraped_data/
 data/
 
+# Working files of the AI coding tools (plans in progress, logs)
+.superpowers/
+
 # Secrets and Credentials
 credentials.json
 token.json
