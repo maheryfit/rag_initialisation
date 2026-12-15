@@ -88,6 +88,34 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:  # Chroma k
     assert workspaces.indexer(1).wait(300)
     assert snapshot(workspaces.index_dir(2)) == before
 
+# while the saved index loads, the status says so (the chat shows it instead of "no index")
+with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+    gate, entered = threading.Event(), threading.Event()
+
+    def slow_model():
+        entered.set()
+        gate.wait(30)
+        return embedding
+
+    # with an active version the embedding model is the slow part, and the message must say "Loading"
+    pages = Path(tmp, "built")
+    write_pages(pages / "scraped_data", 1)
+    from modules.data_processing import load_documents
+    builder = Indexer(str(pages / "chroma_db"), lambda: load_documents(str(pages / "scraped_data")),
+                      lambda: embedding, lambda: MockLLM())
+    builder.request()
+    assert builder.wait(300) and builder.knowledge_base is not None
+    waiting = Indexer(str(pages / "chroma_db"), lambda: load_documents(str(pages / "scraped_data")),
+                      slow_model, lambda: MockLLM())
+    entered.clear()
+    thread = threading.Thread(target=waiting.load)
+    thread.start()
+    assert entered.wait(30), "the load must reach the embedding model"
+    assert "Loading" in waiting.status()["message"], waiting.status()["message"]
+    gate.set()
+    thread.join(120)
+    assert waiting.knowledge_base is not None and "loaded" in waiting.status()["message"].lower()
+
 # the command line works in the space of an existing account, chosen with --user
 import sys
 

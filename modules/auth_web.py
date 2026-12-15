@@ -1,6 +1,7 @@
 """Login, sign-up and logout pages, and the session check in front of the Gradio app."""
 
 import html
+import logging
 import os
 import secrets
 from pathlib import Path
@@ -11,6 +12,8 @@ from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 from starlette.middleware.sessions import SessionMiddleware
 
 from modules.accounts import SESSION_SECONDS, Accounts
+
+logger = logging.getLogger(__name__)
 
 APP_PATH = "/app"  # where app.py mounts Gradio
 BAD_LOGIN = "Nom ou mot de passe incorrect"  # same text for an unknown name, a wrong password, a lock
@@ -48,8 +51,16 @@ def load_secret_key(data_dir: str) -> str:
     return path.read_text(encoding="utf-8").strip()
 
 
-def build_app(accounts: Accounts, secret_key: str) -> Tuple[FastAPI, Callable[[Request], Optional[str]]]:
-    """The FastAPI app with the account pages, and the function that tells who is logged in."""
+def build_app(
+    accounts: Accounts,
+    secret_key: str,
+    on_login: Optional[Callable[[int], None]] = None,
+) -> Tuple[FastAPI, Callable[[Request], Optional[str]]]:
+    """The FastAPI app with the account pages, and the function that tells who is logged in.
+
+    ``on_login(user_id)`` runs after each successful login or sign-up, for example to start
+    loading that user's index. If it fails, the login still succeeds.
+    """
     app = FastAPI()
 
     def current_user(request: Request) -> Optional[str]:
@@ -97,6 +108,11 @@ def build_app(accounts: Accounts, secret_key: str) -> Tuple[FastAPI, Callable[[R
         accounts.close_session(request.session.get("sid"))
         request.session.clear()  # a new session after login, never the one that was there before
         request.session.update(sid=accounts.open_session(user_id), csrf=secrets.token_urlsafe(16), name=name)
+        if on_login:
+            try:
+                on_login(user_id)
+            except Exception:
+                logger.exception("on_login failed for user %s", user_id)
         return RedirectResponse(APP_PATH, status_code=303)
 
     @app.get("/")

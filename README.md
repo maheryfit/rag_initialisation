@@ -81,7 +81,7 @@ data/users/u<id>/chroma_db/   # un dossier par utilisateur (voir « Comptes et e
 - Le projet ne passe à la nouvelle version qu'après la réussite des six retrievers, en remplaçant `active.json` en
   une seule opération. En cas d'erreur ou de fermeture de l'application, l'ancienne version reste active.
 - Les vecteurs des blocs inchangés et les résumés des pages inchangées sont réutilisés.
-- Quand un utilisateur ouvre la page, sa version active est chargée sans vectoriser les pages et aucune construction n'est lancée. Si des
+- Dès qu'un utilisateur se connecte (ou ouvre la page avec une session encore valide), sa version active est chargée en arrière-plan, avec les six retrievers prêts à interroger : aucune page n'est vectorisée et aucune construction n'est lancée. Le chat affiche « Loading » tant que le chargement n'est pas fini. Si des
   pages ont changé depuis, l'interface le signale : cliquez sur **Re-embed**. En ligne de commande, `main.py`
   construit une version avec `--url` ou s'il n'en existe aucune.
 - Les demandes reçues pendant une construction sont regroupées dans une seule construction suivante.

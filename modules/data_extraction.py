@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -21,7 +22,13 @@ SPIDER_PATH = Path(__file__).with_name("web_spider.py")
 
 def output_path(url: str, data_dir: Optional[str] = None) -> Path:
     """JSON file where the scraped data for ``url`` is stored (in ``data_dir``, or the default folder)."""
-    host = (urlparse(url).hostname or "page").replace(":", "-")
+    try:
+        host = urlparse(url).hostname or "page"
+    except ValueError:  # for example an unclosed "[" in the address
+        host = "page"
+    # Only letters, digits, "." and "-": a host such as "..\..\other" must never become a path,
+    # since the file would then leave the folder of its user.
+    host = re.sub(r"[^a-z0-9.-]", "-", host.lower())[:100]
     digest = hashlib.sha256(url.encode()).hexdigest()[:10]
     return Path(data_dir or config.SCRAPED_DATA_DIR) / f"{host}-{digest}.json"
 
